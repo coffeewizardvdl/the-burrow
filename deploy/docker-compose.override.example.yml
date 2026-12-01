@@ -1,0 +1,15 @@
+# Copy to ./docker-compose.override.yml (gitignored) on the Docker host.
+# Compose merges it with docker-compose.yml automatically.
+#
+# Why: .dockerignore keeps data/family.local.json out of the image so real
+# names are never baked into it. Without this mount, the first-run seed uses
+# the DEMO family from data/family.json.
+#
+# Create data/family.local.json BEFORE `docker compose up`, or Docker will
+# create an empty directory at that path and the seed will fail.
+services:
+  burrow:
+    volumes:
+      - ./data/family.local.json:/app/data/family.local.json:ro
+    environment:
+      BURROW_TZ: America/Chicago   # your IANA timezone

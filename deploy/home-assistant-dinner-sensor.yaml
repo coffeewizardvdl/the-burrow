@@ -1,0 +1,51 @@
+# Home Assistant package: push a "tonight's dinner" sensor (e.g. from a meal
+# planner / pantry app) into The Burrow's Dinner place on the wall.
+#
+# It uses the existing voice door POST /api/m/grocery/dinner/voice, so no
+# Burrow code change is needed. Setup:
+#   1. In data/family.local.json add a guest house account, e.g.
+#        { "name": "Pantry", "username": "pantry", "role": "guest", "deck": false }
+#   2. Sign in as a parent -> /admin -> mint a token bound to that guest with
+#      scopes EXACTLY calendar:write and grocery:write.
+#   3. Burrow .env: BURROW_PAT_USERNAME=pantry and BURROW_PAT_TOKEN_ID=<token id>.
+#      The HA host must be inside BURROW_WALL_NETS.
+#   4. HA secrets.yaml: burrow_dinner_token: "Bearer bt_..."
+#   5. Save this as /config/packages/burrow_dinner.yaml (packages enabled in
+#      configuration.yaml), replace <BURROW_HOST> and the sensor id, restart HA.
+#
+# The Burrow accepts 1-60 characters, words only (no emoji). Blank, unknown
+# and unavailable states are skipped.
+
+rest_command:
+  burrow_dinner:
+    url: "http://<BURROW_HOST>:7780/api/m/grocery/dinner/voice"
+    method: POST
+    headers:
+      Authorization: !secret burrow_dinner_token
+      Content-Type: "application/json"
+    payload: '{"dish": {{ dish | to_json }}, "day": "today"}'
+    timeout: 10
+
+automation:
+  - id: burrow_dinner_from_sensor
+    alias: "The Burrow: tonight's dinner from sensor"
+    mode: queued
+    trigger:
+      - platform: state
+        entity_id: sensor.tonights_dinner
+      - platform: time
+        at: "07:00:00"
+      - platform: homeassistant
+        event: start
+    condition:
+      - condition: template
+        value_template: >
+          {% set s = states('sensor.tonights_dinner') | trim %}
+          {{ s not in ['', 'unknown', 'unavailable', 'none', 'None'] }}
+    action:
+      - action: rest_command.burrow_dinner
+        data:
+          dish: >
+            {{ (states('sensor.tonights_dinner')
+                | regex_replace('[^\\w\\s\\-\\'&,.()/]', '')
+                | trim)[:60] }}

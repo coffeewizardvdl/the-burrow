@@ -24,6 +24,8 @@ var/
 
 # Personal family roster (kept untracked so public GitHub forks never commit real children's names, birthdays, or PINs)
 data/family.local.json
+# Per-host compose override (holds the roster mount and local settings)
+docker-compose.override.yml
 
 # Anki runtime roots in this checkout. Production roots live outside the repo;
 # custom development paths belong under sidecar/ or var/, never client/.
