@@ -74,7 +74,7 @@ beforeAll(() => {
 });
 beforeEach(() => {
   for (const name of ENV) delete process.env[name];
-  process.env.BURROW_TZ = 'America/Edmonton';
+  process.env.BURROW_TZ = 'America/Denver';
   seen = [];
 });
 afterEach(() => configureHomeAssistant(null));
