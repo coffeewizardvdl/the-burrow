@@ -16,6 +16,13 @@ import type { DB } from '../../db.ts';
 import { guestVisible, maskGuest, nameFor } from '../../lib/guests.ts';
 import { getUser } from '../../actor.ts';
 import type { OAuthClient } from './google.ts';
+import {
+  HA_CALENDAR_MISCONFIGURED,
+  HA_CALENDAR_NO_HOUSE,
+  haCalendarEntity,
+  haCalendarHouse,
+  haCalendarRequested,
+} from './ha-source.ts';
 import { FEED_IDS, type CalendarFeed, type CalendarFeedId, type CalendarFeedState } from './types.ts';
 
 /** A feed whose newest successful sync is older than this is `stale`. */
@@ -43,6 +50,14 @@ export type FeedConfig = {
   username: string | null;
   /** Work only: the label the family uses for that person, e.g. 'Dad'. */
   labelOverride: string | null;
+  /**
+   * Where the events come from. 'ha' (family only): a Home Assistant calendar
+   * entity named by BURROW_CAL_FAMILY_HA_ENTITY, read through the house's own
+   * HA token (`ha-source.ts`); it needs no OAuth client.
+   */
+  source: 'google' | 'ha';
+  /** 'ha' only: the calendar entity, or null when the setting is malformed. */
+  haEntity: string | null;
 };
 
 const DEFAULT_WORK_USERNAME = 'alex';
@@ -105,6 +120,22 @@ export function pollMs(): number {
 }
 
 export function feedConfig(id: CalendarFeedId): FeedConfig {
+  if (id === 'family' && haCalendarRequested()) {
+    // Set means meant: a malformed entity or a missing HA is reported on the
+    // Keeper's desk (`feedProblem`) rather than silently falling back to Google.
+    const haEntity = haCalendarEntity();
+    return {
+      id,
+      refreshToken: null,
+      calendarId: haEntity,
+      configured: true,
+      client: null,
+      username: null,
+      labelOverride: null,
+      source: 'ha',
+      haEntity,
+    };
+  }
   if (id === 'family') {
     const refreshToken = envValue('BURROW_CAL_FAMILY_REFRESH_TOKEN');
     const calendarId = envValue('BURROW_CAL_FAMILY_CALENDAR_ID');
@@ -116,6 +147,8 @@ export function feedConfig(id: CalendarFeedId): FeedConfig {
       client: oauthClientFor(id),
       username: null,
       labelOverride: null,
+      source: 'google',
+      haEntity: null,
     };
   }
   const refreshToken = envValue('BURROW_CAL_WORK_REFRESH_TOKEN');
@@ -131,7 +164,25 @@ export function feedConfig(id: CalendarFeedId): FeedConfig {
     client: oauthClientFor(id),
     username: envValue('BURROW_CAL_WORK_PERSON') ?? DEFAULT_WORK_USERNAME,
     labelOverride: envValue('BURROW_CAL_WORK_LABEL'),
+    source: 'google',
+    haEntity: null,
   };
+}
+
+/**
+ * Why a configured feed cannot sync as set, or null when it can: a Google feed
+ * with no OAuth client to exchange its token at, or an HA feed whose entity is
+ * malformed or whose house is not configured. Unconfigured feeds have no problem;
+ * they are simply dormant.
+ */
+export function feedProblem(config: FeedConfig): string | null {
+  if (!config.configured) return null;
+  if (config.source === 'ha') {
+    if (!config.haEntity) return HA_CALENDAR_MISCONFIGURED;
+    if (!haCalendarHouse()) return HA_CALENDAR_NO_HOUSE;
+    return null;
+  }
+  return config.client ? null : missingClientMessage(config.id);
 }
 
 /**
@@ -208,7 +259,7 @@ export function anyConfigured(): boolean {
  * perfectly good refresh token and have nowhere to take it.
  */
 export function liveFeeds(): FeedConfig[] {
-  return feedConfigs().filter(({ configured, client }) => configured && !!client);
+  return feedConfigs().filter((config) => config.configured && feedProblem(config) === null);
 }
 
 type FeedRow = {
@@ -423,7 +474,7 @@ export function seedFeeds(db: DB, at: number): void {
       // work feed bound to nobody keeps reporting that first — the binding is
       // the more specific error, and a client that is merely absent is named by
       // its own settings anyway.
-      const missingClient = config.configured && !config.client;
+      const problem = feedProblem(config);
       // Seeding runs at process start, which is the human act of restarting the
       // service — so it is also the moment a `disconnected` feed gets one more
       // chance. A pause is a deliberate choice and survives; a connection and
@@ -432,7 +483,7 @@ export function seedFeeds(db: DB, at: number): void {
         existing?.state === 'disconnected' ? 'not_connected' : existing?.state ?? 'not_connected';
       const nextState: CalendarFeedState = !config.configured
         ? 'not_connected'
-        : unknownPerson || missingClient
+        : unknownPerson || problem
           ? 'disconnected'
           : carried;
       // The SETTING, never the username in it. `workLabel` above already
@@ -442,9 +493,7 @@ export function seedFeeds(db: DB, at: number): void {
       // has to go and edit anyway; its value is in their own drop-in.
       const nextError = unknownPerson
         ? 'BURROW_CAL_WORK_PERSON names a person who is not in the house'
-        : missingClient
-          ? missingClientMessage(config.id)
-          : null;
+        : problem;
 
       // INSERT OR IGNORE, and then the UPDATE unconditionally.
       //

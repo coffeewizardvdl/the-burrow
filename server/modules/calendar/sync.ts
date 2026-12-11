@@ -16,6 +16,7 @@ import type { DB } from '../../db.ts';
 import {
   anyConfigured,
   feedConfig,
+  feedProblem,
   feedRow,
   liveFeeds,
   missingClientMessage,
@@ -30,6 +31,8 @@ import {
   listEvents,
   type GoogleEvent,
 } from './google.ts';
+import { sharedHomeAssistant } from '../../ha.ts';
+import { listHAEvents } from './ha-source.ts';
 import { dayOf, shiftDay, startOfDay, tz } from './time.ts';
 import { FEED_IDS, type CalendarFeedId } from './types.ts';
 import { keepWindow, missingTracked, type Fetched, type KeepInput } from './write/keep.ts';
@@ -278,8 +281,47 @@ export function syncFeed(db: DB, feed: CalendarFeedId, at: number): Promise<Sync
   return job;
 }
 
+/** A failed read, settled the same way for every source: auth breaks the feed, the rest back off. */
+function failed(db: DB, feed: CalendarFeedId, error: unknown, at: number): SyncOutcome {
+  const message =
+    error instanceof GoogleError ? error.message : 'the sync failed unexpectedly';
+  const kind = error instanceof GoogleError ? error.kind : 'other';
+  if (kind === 'auth' || kind === 'scope') {
+    markDisconnected(db, feed, message, at);
+    return { feed, result: 'disconnected', error: message };
+  }
+  markRetry(db, feed, message, at);
+  return { feed, result: 'retrying', error: message };
+}
+
+/** The family feed from a Home Assistant calendar entity (`ha-source.ts`): read-only, no wall reconcile. */
+async function runHASync(db: DB, feed: CalendarFeedId, at: number): Promise<SyncOutcome> {
+  const config = feedConfig(feed);
+  if (feedRow(db, feed)?.state === 'paused') return { feed, result: 'paused' };
+  const problem = feedProblem(config);
+  if (problem || !config.haEntity) {
+    const message = problem ?? 'the Home Assistant calendar is not configured';
+    markDisconnected(db, feed, message, at);
+    return { feed, result: 'disconnected', error: message };
+  }
+  try {
+    // The house's one shared client: the same connection the Map and weather use.
+    const house = await sharedHomeAssistant().catch(() => undefined);
+    if (!house) throw new GoogleError('retry', 'Home Assistant is not reachable for the calendar read');
+    const items = await listHAEvents(house, config.haEntity, syncWindow(at));
+    const rows = items
+      .map((event) => toRow(feed, event))
+      .filter((row): row is EventRow => row !== null);
+    if (!replaceWindow(db, feed, rows, at)) return { feed, result: 'paused' };
+    return { feed, result: 'synced', events: rows.length };
+  } catch (error) {
+    return failed(db, feed, error, at);
+  }
+}
+
 async function runSync(db: DB, feed: CalendarFeedId, at: number): Promise<SyncOutcome> {
   const config = feedConfig(feed);
+  if (config.source === 'ha') return runHASync(db, feed, at);
   if (!config.configured || !config.refreshToken || !config.calendarId) {
     return { feed, result: 'dormant' };
   }
@@ -321,15 +363,7 @@ async function runSync(db: DB, feed: CalendarFeedId, at: number): Promise<SyncOu
     }
     return { feed, result: 'synced', events: rows.length };
   } catch (error) {
-    const message =
-      error instanceof GoogleError ? error.message : 'the sync failed unexpectedly';
-    const kind = error instanceof GoogleError ? error.kind : 'other';
-    if (kind === 'auth' || kind === 'scope') {
-      markDisconnected(db, feed, message, at);
-      return { feed, result: 'disconnected', error: message };
-    }
-    markRetry(db, feed, message, at);
-    return { feed, result: 'retrying', error: message };
+    return failed(db, feed, error, at);
   }
 }
 
@@ -424,11 +458,13 @@ function logOutcome(outcome: SyncOutcome): void {
  */
 export function dormantReason(): string | null {
   if (liveFeeds().length > 0) return null;
+  const family = feedConfig('family');
+  if (family.source === 'ha') return feedProblem(family);
   return anyConfigured()
     ? 'no configured feed has an OAuth client — set BURROW_CAL_CLIENT_ID and ' +
       'BURROW_CAL_CLIENT_SECRET, or a per-feed pair like BURROW_CAL_WORK_CLIENT_ID ' +
       'and BURROW_CAL_WORK_CLIENT_SECRET'
-    : 'neither feed has both a refresh token and a calendar id';
+    : 'neither feed has both a refresh token and a calendar id (or BURROW_CAL_FAMILY_HA_ENTITY)';
 }
 
 export function startCalendar(db: DB): void {

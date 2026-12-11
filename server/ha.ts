@@ -198,6 +198,11 @@ function validServiceData(
 
 /** A weather entity the forecast read may name. */
 export const HA_WEATHER_ENTITY = /^weather\.[a-z0-9_]+$/;
+/** A calendar entity the Calendar's HA feed may name (`calendar/ha-source.ts`). */
+export const HA_CALENDAR_ENTITY = /^calendar\.[a-z0-9_]+$/;
+/** A house calendar's 90-day window, with room to spare. */
+const HA_CALENDAR_MAX_BYTES = 4 * 1024 * 1024;
+export type HACalendarReply = { status: number; body: unknown };
 /** Home Assistant's fifteen sky conditions (homeassistant/components/weather/const.py, ATTR_CONDITION_*). */
 export const HA_WEATHER_CONDITIONS = [
   'clear-night', 'cloudy', 'exceptional', 'fog', 'hail', 'lightning', 'lightning-rainy', 'partlycloudy',
@@ -660,6 +665,29 @@ export class HomeAssistantClient {
     const days = forecastDays(entityId, JSON.parse(new TextDecoder().decode(await boundedHABytes(response, 262_144))));
     if (!days) throw new Error('Weather forecast was malformed');
     return days;
+  }
+
+  /**
+   * One calendar entity's events between two instants, for the Calendar's
+   * family feed when it mirrors an HA calendar (`calendar/ha-source.ts`):
+   * `GET /api/calendars/<entity>`. A read: nothing in the house changes. The
+   * reply is the status and, on 200, the bounded, parsed body; the caller
+   * checks its shape. Never answers with the URL or the token.
+   */
+  async calendarEvents(entityId: string, start: string, end: string, signal?: AbortSignal): Promise<HACalendarReply> {
+    if (!HA_CALENDAR_ENTITY.test(entityId)) throw new Error('Invalid calendar entity');
+    const query = `?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`;
+    const response = await this.request(`/api/calendars/${entityId}${query}`, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { status: response.status, body: null };
+    }
+    const bytes = await boundedHABytes(response, HA_CALENDAR_MAX_BYTES);
+    return { status: response.status, body: JSON.parse(new TextDecoder().decode(bytes)) as unknown };
   }
 
   async timerIntent(body: TimerIntent, signal?: AbortSignal): Promise<unknown> {

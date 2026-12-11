@@ -10,6 +10,9 @@ The stock `docker-compose.yml` runs the demo. To run it for a real family:
    without this mount the first boot seeds the demo family.
 3. **Configure integrations:** `cp .env.example .env` and fill in the sections you use
    (Home Assistant URL and long-lived token, `BURROW_WEATHER_ENTITY`, Google Calendar…).
+   For an iCloud (or any non-Google) family calendar, add it to Home Assistant
+   (CalDAV integration; iCloud needs an app-specific password) and set
+   `BURROW_CAL_FAMILY_HA_ENTITY=calendar.<name>`.
 4. **Boot:** `docker compose up -d --build`, then
    `docker compose exec burrow cat /app/var/initial-credentials.txt` for each person's
    first passphrase. Hand them out, then delete that file.
